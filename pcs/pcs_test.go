@@ -54,6 +54,13 @@ func TestQeIdentityURL(t *testing.T) {
 	}
 }
 
+func TestQeIdentityURLWithEvaluationDataNumber(t *testing.T) {
+	want := TdxBaseURL + "/qe/identity?tcbEvaluationDataNumber=17"
+	if got := QeIdentityURLWithEvaluationDataNumber(17); got != want {
+		t.Errorf("QeIdentityURLWithEvaluationDataNumber(17) = %q. Expected %q", got, want)
+	}
+}
+
 func createExtension(t *testing.T, oid asn1.ObjectIdentifier, value []byte) pkix.Extension {
 	t.Helper()
 	valueBytes, err := asn1.Marshal(value)
