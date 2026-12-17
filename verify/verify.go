@@ -269,6 +269,19 @@ type Collateral struct {
 	RootCaCrl                               *x509.RevocationList
 }
 
+// RawCollateral contains collateral as served by the Intel PCS API: response bodies, URL-decoded
+// PEM issuer chains (signing certificate, then root) and DER CRLs. The CRLs and their issuer chain
+// are only required if Options.CheckRevocations is set.
+type RawCollateral struct {
+	TcbInfo               []byte // {"tcbInfo": {...}, "signature": "..."}
+	TcbInfoIssuerChain    []byte
+	QeIdentity            []byte // {"enclaveIdentity": {...}, "signature": "..."}
+	QeIdentityIssuerChain []byte
+	PckCrl                []byte
+	PckCrlIssuerChain     []byte
+	RootCaCrl             []byte
+}
+
 // CRLUnavailableErr represents a problem with fetching the CRL from the network.
 // This type is special to allow for easy "fail open" semantics for CRL unavailability. See
 // Adam Langley's write-up on CRLs and network unreliability
@@ -316,24 +329,29 @@ func bytesToEcdsaPubKey(b []byte) (*ecdsa.PublicKey, error) {
 	return publicKey, nil
 }
 
-func headerToIssuerChain(header map[string][]string, phrase string) (*x509.Certificate, *x509.Certificate, error) {
+func headerToIssuerChain(header map[string][]string, phrase string) ([]byte, error) {
 	issuerChain, ok := header[phrase]
 	if !ok {
-		return nil, nil, fmt.Errorf("%q is empty", phrase)
+		return nil, fmt.Errorf("%q is empty", phrase)
 	}
 	if len(issuerChain) != 1 {
-		return nil, nil, fmt.Errorf("issuer chain is expected to be of size 1, found %d", len(issuerChain))
+		return nil, fmt.Errorf("issuer chain is expected to be of size 1, found %d", len(issuerChain))
 	}
 	if issuerChain[0] == "" {
-		return nil, nil, fmt.Errorf("issuer chain certificates missing in %q", phrase)
+		return nil, fmt.Errorf("issuer chain certificates missing in %q", phrase)
 	}
 
 	certChain, err := url.QueryUnescape(issuerChain[0])
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to decode issuer chain in %q: %v", phrase, err)
+		return nil, fmt.Errorf("unable to decode issuer chain in %q: %v", phrase, err)
 	}
+	return []byte(certChain), nil
+}
 
-	intermediate, rem := pem.Decode([]byte(certChain))
+// parseIssuerChain parses a PEM issuer chain consisting of the signing certificate followed by the
+// root certificate.
+func parseIssuerChain(certChain []byte, phrase string) (*x509.Certificate, *x509.Certificate, error) {
+	intermediate, rem := pem.Decode(certChain)
 	if intermediate == nil || len(rem) == 0 {
 		return nil, nil, fmt.Errorf("could not parse PEM formatted signing certificate in %q", phrase)
 	}
@@ -383,29 +401,21 @@ func bodyToRawMessage(name string, body []byte) ([]byte, error) {
 	return val, nil
 }
 
-func getPckCrl(ctx context.Context, ca string, getter trust.HTTPSGetter, collateral *Collateral) error {
+func getPckCrl(ctx context.Context, ca string, getter trust.HTTPSGetter, collateral *RawCollateral) error {
 	pckCrlURL := pcs.PckCrlURL(ca)
 	logger.V(2).Info("Getting PCK CRL: ", pckCrlURL)
 	header, body, err := trust.GetWith(ctx, getter, pckCrlURL)
 	if err != nil {
 		return CRLUnavailableErr{multierr.Append(err, errors.New("could not fetch PCK CRL"))}
 	}
-	pckCrlIntermediateCert, pckCrlRootCert, err := headerToIssuerChain(header, pcs.SgxPckCrlIssuerChainPhrase)
-	if err != nil {
+	if collateral.PckCrlIssuerChain, err = headerToIssuerChain(header, pcs.SgxPckCrlIssuerChainPhrase); err != nil {
 		return err
 	}
-	collateral.PckCrlIssuerIntermediateCertificate = pckCrlIntermediateCert
-	collateral.PckCrlIssuerRootCertificate = pckCrlRootCert
-
-	crl, err := bodyToCrl(body)
-	if err != nil {
-		return CRLUnavailableErr{multierr.Append(err, errors.New("could not fetch PCK CRL"))}
-	}
-	collateral.PckCrl = crl
+	collateral.PckCrl = body
 	return nil
 }
 
-func getTcbInfo(ctx context.Context, fmspc string, getter trust.HTTPSGetter, collateral *Collateral, evaluationDataNumber int) error {
+func getTcbInfo(ctx context.Context, fmspc string, getter trust.HTTPSGetter, collateral *RawCollateral, evaluationDataNumber int) error {
 	tcbInfoURL := pcs.TcbInfoURL(fmspc)
 	if evaluationDataNumber > 0 {
 		tcbInfoURL = pcs.TcbInfoURLWithEvaluationDataNumber(fmspc, evaluationDataNumber)
@@ -418,45 +428,16 @@ func getTcbInfo(ctx context.Context, fmspc string, getter trust.HTTPSGetter, col
 			Msg: fmt.Sprintf("could not receive tcbInfo response: %v", err),
 		}
 	}
-
-	tcbInfoIntermediateCert, tcbInfoRootCert, err := headerToIssuerChain(header, pcs.TcbInfoIssuerChainPhrase)
-	if err != nil {
+	if collateral.TcbInfoIssuerChain, err = headerToIssuerChain(header, pcs.TcbInfoIssuerChainPhrase); err != nil {
 		return &trust.AttestationRecreationErr{
 			Msg: err.Error(),
 		}
 	}
-
-	collateral.TcbInfoIssuerIntermediateCertificate = tcbInfoIntermediateCert
-	collateral.TcbInfoIssuerRootCertificate = tcbInfoRootCert
-
-	if err := json.Unmarshal(body, &collateral.TdxTcbInfo); err != nil {
-		return &trust.AttestationRecreationErr{
-			Msg: fmt.Sprintf("unable to unmarshal tcbInfo response: %v", err),
-		}
-	}
-
-	// According to the docs [1], if we explicitly requested an evaluation number and the request
-	// succeeded, the response should contain exactly that number. If there's a mismatch, we're
-	// either dealing with a non-compliant PCS or being MITM'd.
-	//
-	// [1]: https://api.portal.trustedservices.intel.com/content/documentation.html#pcs-tcb-info-tdx-v4
-	if evaluationDataNumber > 0 && collateral.TdxTcbInfo.TcbInfo.TcbEvaluationDataNumber < evaluationDataNumber {
-		return &trust.AttestationRecreationErr{
-			Msg: fmt.Sprintf("PCS responded with an outdated TcbEvaluationDataNumber (got %d, requested %d)", collateral.TdxTcbInfo.TcbInfo.TcbEvaluationDataNumber, evaluationDataNumber),
-		}
-	}
-
-	tcbInfoRawBody, err := bodyToRawMessage(tcbInfoPhrase, body)
-	if err != nil {
-		return &trust.AttestationRecreationErr{
-			Msg: err.Error(),
-		}
-	}
-	collateral.TcbInfoBody = tcbInfoRawBody
+	collateral.TcbInfo = body
 	return nil
 }
 
-func getQeIdentity(ctx context.Context, getter trust.HTTPSGetter, collateral *Collateral) error {
+func getQeIdentity(ctx context.Context, getter trust.HTTPSGetter, collateral *RawCollateral) error {
 	qeIdentityURL := pcs.QeIdentityURL()
 	logger.V(2).Info("Getting QE Identity: ", qeIdentityURL)
 	header, body, err := trust.GetWith(ctx, getter, qeIdentityURL)
@@ -465,34 +446,21 @@ func getQeIdentity(ctx context.Context, getter trust.HTTPSGetter, collateral *Co
 			Msg: fmt.Sprintf("could not receive QeIdentity response: %v", err),
 		}
 	}
-
-	qeIdentityIntermediateCert, qeIdentityRootCert, err := headerToIssuerChain(header, pcs.SgxQeIdentityIssuerChainPhrase)
-	if err != nil {
+	if collateral.QeIdentityIssuerChain, err = headerToIssuerChain(header, pcs.SgxQeIdentityIssuerChainPhrase); err != nil {
 		return &trust.AttestationRecreationErr{
 			Msg: err.Error(),
 		}
 	}
-	collateral.QeIdentityIssuerIntermediateCertificate = qeIdentityIntermediateCert
-	collateral.QeIdentityIssuerRootCertificate = qeIdentityRootCert
-
-	if err := json.Unmarshal(body, &collateral.QeIdentity); err != nil {
-		return &trust.AttestationRecreationErr{
-			Msg: fmt.Sprintf("unable to unmarshal QeIdentity response: %v", err),
-		}
-	}
-
-	qeIdentityRawBody, err := bodyToRawMessage(enclaveIdentityPhrase, body)
-	if err != nil {
-		return &trust.AttestationRecreationErr{
-			Msg: err.Error(),
-		}
-	}
-	collateral.EnclaveIdentityBody = qeIdentityRawBody
+	collateral.QeIdentity = body
 	return nil
 }
 
-func getRootCrl(ctx context.Context, getter trust.HTTPSGetter, collateral *Collateral) error {
-	rootCrlURL := collateral.QeIdentityIssuerRootCertificate.CRLDistributionPoints // QE identity issuer chain's root certificate contains URL for Root CA CRL
+func getRootCrl(ctx context.Context, getter trust.HTTPSGetter, collateral *RawCollateral) error {
+	_, rootCert, err := parseIssuerChain(collateral.QeIdentityIssuerChain, pcs.SgxQeIdentityIssuerChainPhrase)
+	if err != nil {
+		return err
+	}
+	rootCrlURL := rootCert.CRLDistributionPoints // QE identity issuer chain's root certificate contains URL for Root CA CRL
 	if len(rootCrlURL) == 0 {
 		return ErrEmptyRootCRLUrl
 	}
@@ -504,24 +472,23 @@ func getRootCrl(ctx context.Context, getter trust.HTTPSGetter, collateral *Colla
 			errs = multierr.Append(errs, err)
 			continue
 		}
-		crl, err := bodyToCrl(body)
-		if err != nil {
+		if _, err := bodyToCrl(body); err != nil {
 			errs = multierr.Append(errs, err)
 			continue
 		}
-		collateral.RootCaCrl = crl
+		collateral.RootCaCrl = body
 		return nil
 	}
 
 	return CRLUnavailableErr{multierr.Append(errs, errors.New("could not fetch root CRL"))}
 }
 
-func obtainCollateral(ctx context.Context, fmspc string, ca string, options *Options) (*Collateral, error) {
+func obtainCollateral(ctx context.Context, fmspc string, ca string, options *Options) (*RawCollateral, error) {
 	getter := options.Getter
 	if getter == nil {
 		getter = trust.DefaultHTTPSGetter()
 	}
-	collateral := &Collateral{}
+	collateral := &RawCollateral{}
 	logger.V(1).Info("Getting TCB Info API response from the Intel PCS")
 	if err := getTcbInfo(ctx, fmspc, getter, collateral, options.EvaluationDataNumber); err != nil {
 		return nil, fmt.Errorf("unable to receive tcbInfo: %v", err)
@@ -547,6 +514,68 @@ func obtainCollateral(ctx context.Context, fmspc string, ca string, options *Opt
 		logger.V(1).Info("Successfully received Root CA CRL from the Intel PCS")
 	}
 	return collateral, nil
+}
+
+// parse parses raw collateral. The signed values are extracted with exact key matching, because
+// unmarshaling into a struct matches keys case-insensitively, so that an unsigned "TCBInfo" could
+// shadow the signed "tcbInfo".
+func (r *RawCollateral) parse() (*Collateral, error) {
+	c := &Collateral{}
+	var err error
+
+	if c.TcbInfoBody, c.TdxTcbInfo.Signature, err = splitSignedResponse(tcbInfoPhrase, r.TcbInfo); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(c.TcbInfoBody, &c.TdxTcbInfo.TcbInfo); err != nil {
+		return nil, fmt.Errorf("unable to unmarshal tcbInfo: %v", err)
+	}
+	if c.TcbInfoIssuerIntermediateCertificate, c.TcbInfoIssuerRootCertificate, err = parseIssuerChain(r.TcbInfoIssuerChain, pcs.TcbInfoIssuerChainPhrase); err != nil {
+		return nil, err
+	}
+
+	if c.EnclaveIdentityBody, c.QeIdentity.Signature, err = splitSignedResponse(enclaveIdentityPhrase, r.QeIdentity); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(c.EnclaveIdentityBody, &c.QeIdentity.EnclaveIdentity); err != nil {
+		return nil, fmt.Errorf("unable to unmarshal enclaveIdentity: %v", err)
+	}
+	if c.QeIdentityIssuerIntermediateCertificate, c.QeIdentityIssuerRootCertificate, err = parseIssuerChain(r.QeIdentityIssuerChain, pcs.SgxQeIdentityIssuerChainPhrase); err != nil {
+		return nil, err
+	}
+
+	if len(r.PckCrl) > 0 {
+		if c.PckCrl, err = bodyToCrl(r.PckCrl); err != nil {
+			return nil, fmt.Errorf("PCK CRL: %v", err)
+		}
+	}
+	if len(r.PckCrlIssuerChain) > 0 {
+		if c.PckCrlIssuerIntermediateCertificate, c.PckCrlIssuerRootCertificate, err = parseIssuerChain(r.PckCrlIssuerChain, pcs.SgxPckCrlIssuerChainPhrase); err != nil {
+			return nil, err
+		}
+	}
+	if len(r.RootCaCrl) > 0 {
+		if c.RootCaCrl, err = bodyToCrl(r.RootCaCrl); err != nil {
+			return nil, fmt.Errorf("root CA CRL: %v", err)
+		}
+	}
+	return c, nil
+}
+
+// splitSignedResponse returns the signed value of name and the signature of a PCS response.
+func splitSignedResponse(name string, body []byte) ([]byte, string, error) {
+	value, err := bodyToRawMessage(name, body)
+	if err != nil {
+		return nil, "", err
+	}
+	rawSignature, err := bodyToRawMessage("signature", body)
+	if err != nil {
+		return nil, "", err
+	}
+	var signature string
+	if err := json.Unmarshal(rawSignature, &signature); err != nil {
+		return nil, "", fmt.Errorf("unable to unmarshal signature of %q: %v", name, err)
+	}
+	return value, signature, nil
 }
 
 func checkCollateralExpiration(collateral *Collateral, options *Options) error {
@@ -1469,6 +1498,15 @@ func verifyTCBinfo(options *Options) error {
 		return fmt.Errorf("tcbInfo response verification failed: %v", err)
 	}
 
+	// For collateral fetched from PCS: according to the docs [1], if we explicitly requested an
+	// evaluation number and the request succeeded, the response should contain exactly that number.
+	// If there's a mismatch, we're either dealing with a non-compliant PCS or being MITM'd.
+	//
+	// [1]: https://api.portal.trustedservices.intel.com/content/documentation.html#pcs-tcb-info-tdx-v4
+	if n := options.EvaluationDataNumber; n > 0 && tcbInfo.TcbEvaluationDataNumber < n {
+		return fmt.Errorf("TCB info has an outdated TcbEvaluationDataNumber (got %d, requested %d)", tcbInfo.TcbEvaluationDataNumber, n)
+	}
+
 	return nil
 }
 
@@ -1649,9 +1687,12 @@ func tdxQuote(ctx context.Context, quote any, options *Options) error {
 		if err != nil {
 			return err
 		}
-		collateral, err = obtainCollateral(ctx, exts.FMSPC, ca, options)
+		raw, err := obtainCollateral(ctx, exts.FMSPC, ca, options)
 		if err != nil {
 			return err
+		}
+		if collateral, err = raw.parse(); err != nil {
+			return fmt.Errorf("could not parse collaterals: %w", err)
 		}
 		logger.V(1).Info("Collaterals successfully obtained using the APIs from the Intel PCS")
 	}

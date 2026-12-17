@@ -457,10 +457,24 @@ func TestNegativeVerification(t *testing.T) {
 	}
 }
 
+// fetchTestCollateral fetches and parses the sample collateral.
+func fetchTestCollateral(t *testing.T, fmspc string) *Collateral {
+	t.Helper()
+	raw, err := obtainCollateral(context.Background(), fmspc, platformIssuerID, &Options{CheckRevocations: true, Getter: testcases.TestGetter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collateral, err := raw.parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return collateral
+}
+
 func TestGetPckCrl(t *testing.T) {
 	getter := testcases.TestGetter
 	ca := platformIssuerID
-	collateral := &Collateral{}
+	collateral := &RawCollateral{}
 	if err := getPckCrl(context.Background(), ca, getter, collateral); err != nil {
 		t.Error(err)
 	}
@@ -471,31 +485,26 @@ func TestGetTcbInfo(t *testing.T) {
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 
-	collateral := &Collateral{}
+	collateral := &RawCollateral{}
 	if err := getTcbInfo(context.Background(), fmspc, getter, collateral, 0); err != nil {
 		t.Error(err)
 	}
 }
 
-func TestGetTcbInfoOutdatedTcbEvalutationDataNumber(t *testing.T) {
-	getter := testcases.TestGetter
-	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
-	fmspc := hex.EncodeToString(fmspcBytes)
-
-	collateral := &Collateral{}
-
-	err := getTcbInfo(context.Background(), fmspc, getter, collateral, 255)
-	if err == nil {
-		t.Fatal("expected an error when PCS returns outdated TcbEvalutationDataNumber")
-	}
-	if !strings.Contains(err.Error(), "outdated TcbEvaluationDataNumber") {
-		t.Fatalf("unexpected error when PCS returns outdated TcbEvalutationDataNumber: %v", err)
+func TestVerifyTcbInfoEvaluationDataNumber(t *testing.T) {
+	collateral := fetchTestCollateral(t, "50806f000000")
+	for n, wantErr := range map[int]bool{0: false, 15: false, 16: true} {
+		options := &Options{collateral: collateral, Now: testTimeSet(currentTime), EvaluationDataNumber: n}
+		err := verifyTCBinfo(options)
+		if wantErr != (err != nil) || (wantErr && !strings.Contains(err.Error(), "TCB info has an outdated")) {
+			t.Errorf("verifyTCBinfo() with EvaluationDataNumber %d = %v, want error: %v", n, err, wantErr)
+		}
 	}
 }
 
 func TestGetQeIdentity(t *testing.T) {
 	getter := testcases.TestGetter
-	collateral := &Collateral{}
+	collateral := &RawCollateral{}
 	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
 		t.Error(err)
 	}
@@ -503,7 +512,7 @@ func TestGetQeIdentity(t *testing.T) {
 
 func TestGetRootCRL(t *testing.T) {
 	getter := testcases.TestGetter
-	collateral := &Collateral{}
+	collateral := &RawCollateral{}
 	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
 		t.Fatal(err)
 	}
@@ -544,14 +553,10 @@ func TestExtractFmspcAndCaFromPckCert(t *testing.T) {
 func TestObtainAndVerifyCollateral(t *testing.T) {
 	getter := testcases.TestGetter
 
-	ca := platformIssuerID
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 	options := &Options{GetCollateral: true, CheckRevocations: true, Getter: getter, Now: testTimeSet(currentTime)}
-	collateral, err := obtainCollateral(context.Background(), fmspc, ca, options)
-	if err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	options.collateral = collateral
 	if err := verifyCollateral(options); err != nil {
 		t.Error(err)
@@ -560,15 +565,11 @@ func TestObtainAndVerifyCollateral(t *testing.T) {
 
 func TestNegativeObtainAndVerifyCollateral(t *testing.T) {
 	getter := testcases.TestGetter
-	ca := platformIssuerID
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 
 	options := &Options{GetCollateral: true, CheckRevocations: true, Getter: getter, Now: testTimeSet(futureTime)}
-	collateral, err := obtainCollateral(context.Background(), fmspc, ca, options)
-	if err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	options.collateral = collateral
 	wantErr := "tcbInfo has expired"
 	if err := verifyCollateral(options); err == nil || err.Error() != wantErr {
@@ -577,15 +578,10 @@ func TestNegativeObtainAndVerifyCollateral(t *testing.T) {
 }
 
 func TestVerifyUsingTcbInfoV4(t *testing.T) {
-	getter := testcases.TestGetter
-
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 
-	collateral := &Collateral{}
-	if err := getTcbInfo(context.Background(), fmspc, getter, collateral, 0); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
@@ -639,8 +635,6 @@ func TestVerifyUsingTcbInfoV4(t *testing.T) {
 }
 
 func TestVerifyUsingTcbInfoV5(t *testing.T) {
-	getter := testcases.TestGetter
-
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuoteV5)
 	if err != nil {
 		t.Fatal(err)
@@ -654,11 +648,7 @@ func TestVerifyUsingTcbInfoV5(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmspc := ext.FMSPC
-	collateral := &Collateral{}
-
-	if err := getTcbInfo(context.Background(), fmspc, getter, collateral, 0); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	tcbInfo := collateral.TdxTcbInfo.TcbInfo
 
 	quote, ok := anyQuote.(*pb.QuoteV5)
@@ -696,15 +686,10 @@ func TestVerifyUsingTcbInfoV5(t *testing.T) {
 }
 
 func TestNegativeVerifyUsingTcbInfoV4(t *testing.T) {
-	getter := testcases.TestGetter
-
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 
-	collateral := &Collateral{}
-	if err := getTcbInfo(context.Background(), fmspc, getter, collateral, 0); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
@@ -755,12 +740,7 @@ func TestNegativeVerifyUsingTcbInfoV4(t *testing.T) {
 }
 
 func TestVerifyUsingQeIdentityV4(t *testing.T) {
-	getter := testcases.TestGetter
-
-	collateral := &Collateral{}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, "50806f000000")
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
@@ -779,12 +759,7 @@ func TestVerifyUsingQeIdentityV4(t *testing.T) {
 }
 
 func TestVerifyUsingQeIdentityV5(t *testing.T) {
-	getter := testcases.TestGetter
-
-	collateral := &Collateral{}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, "50806f000000")
 
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuoteV5)
 	if err != nil {
@@ -807,12 +782,7 @@ func TestVerifyUsingQeIdentityV5(t *testing.T) {
 }
 
 func TestNegativeVerifyUsingQeIdentityV4(t *testing.T) {
-	getter := testcases.TestGetter
-
-	collateral := &Collateral{}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, "50806f000000")
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
@@ -857,15 +827,10 @@ func TestNegativeVerifyUsingQeIdentityV4(t *testing.T) {
 }
 
 func TestNegativeTcbInfoTcbStatusV4(t *testing.T) {
-	getter := testcases.TestGetter
-
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 
-	collateral := &Collateral{}
-	if err := getTcbInfo(context.Background(), fmspc, getter, collateral, 0); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
@@ -909,12 +874,7 @@ func TestNegativeTcbInfoTcbStatusV4(t *testing.T) {
 }
 
 func TestNegativeCheckQeStatusV4(t *testing.T) {
-	getter := testcases.TestGetter
-
-	collateral := &Collateral{}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, "50806f000000")
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
@@ -941,8 +901,6 @@ func TestNegativeCheckQeStatusV4(t *testing.T) {
 }
 
 func TestValidateCRL(t *testing.T) {
-	getter := testcases.TestGetter
-
 	quote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
@@ -951,17 +909,7 @@ func TestValidateCRL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca := platformIssuerID
-	collateral := &Collateral{}
-	if err := getPckCrl(context.Background(), ca, getter, collateral); err != nil {
-		t.Fatal(err)
-	}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
-		t.Fatal(err)
-	}
-	if err := getRootCrl(context.Background(), getter, collateral); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, "50806f000000")
 
 	if err := validateCRL(collateral.RootCaCrl, chain.RootCertificate); err != nil {
 		t.Error(err)
@@ -1001,16 +949,10 @@ func TestNegativeCheckRevocation(t *testing.T) {
 }
 
 func TestSupportedTcbLevelsFromCollateral(t *testing.T) {
-	getter := testcases.TestGetter
-
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 
-	ca := platformIssuerID
-	collateral, err := obtainCollateral(context.Background(), fmspc, ca, &Options{Getter: getter})
-	if err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	tcbInfo := collateral.TdxTcbInfo.TcbInfo
 	// Due to updated SVN values in the sample response, it will result in TCB status failure,
 	// when compared to the TD Quote Body's TeeTcbSvn value.
@@ -1105,10 +1047,7 @@ func TestSupportedTcbLevelsFromCollateral(t *testing.T) {
 	}
 
 	t.Run("regression test no TCB level", func(t *testing.T) {
-		collateral, err := obtainCollateral(context.Background(), fmspc, ca, &Options{Getter: getter})
-		if err != nil {
-			t.Fatal(err)
-		}
+		collateral := fetchTestCollateral(t, fmspc)
 		collateral.QeIdentity.EnclaveIdentity.TcbLevels = nil
 		_, _, err = SupportedTcbLevelsFromCollateral(quote, &Options{
 			GetCollateral:     true,
@@ -1262,18 +1201,10 @@ var rawTdxQuoteFuncs = map[string]func([]byte, *Options) error{
 }
 
 func TestDisableTcbStatusCheckOption(t *testing.T) {
-	getter := testcases.TestGetter
-
 	fmspcBytes := []byte{80, 128, 111, 0, 0, 0}
 	fmspc := hex.EncodeToString(fmspcBytes)
 
-	collateral := &Collateral{}
-	if err := getTcbInfo(context.Background(), fmspc, getter, collateral, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
-		t.Fatal(err)
-	}
+	collateral := fetchTestCollateral(t, fmspc)
 	anyQuote, err := abi.QuoteToProto(testdata.RawQuote)
 	if err != nil {
 		t.Fatal(err)
