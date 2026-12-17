@@ -131,8 +131,8 @@ var (
 	ErrCrlEmpty = errors.New("CRL is empty")
 	// ErrTrustedCertEmpty error returned when no trusted certificate is provided for verification
 	ErrTrustedCertEmpty = errors.New("trusted certificate is empty")
-	// ErrRevocationCheckFailed error returned when CheckRevocations parameter is set to true and GetCollateral is set to false
-	ErrRevocationCheckFailed = errors.New("unable to check for certificate revocation as GetCollateral parameter in the options is set to false")
+	// ErrRevocationCheckFailed error returned when CheckRevocations parameter is set to true but neither GetCollateral nor Collateral is set
+	ErrRevocationCheckFailed = errors.New("unable to check for certificate revocation as neither GetCollateral nor Collateral is set in the options")
 	// ErrTcbInfoTcbLevelsMissing error returned when TCBLevels array in TCB info is of length 0
 	ErrTcbInfoTcbLevelsMissing = errors.New("tcbInfo contains empty TcbLevels")
 	// ErrQeIdentityTcbLevelsMissing error returned when TCBLevels array in QE Identity is of length 0
@@ -181,8 +181,8 @@ const (
 
 // Options represents verification options for a TDX attestation quote.
 type Options struct {
-	// CheckRevocations set to true if the verifier should retrieve the CRL from the network and check
-	// if the PCK certificate chain have been revoked.
+	// CheckRevocations set to true if the verifier should check if the PCK certificate chain have
+	// been revoked, using the CRLs retrieved from the network or provided in Collateral.
 	CheckRevocations bool
 	// GetCollateral set to true if the verifier should retrieve the collaterals from the network using PCS.
 	GetCollateral bool
@@ -200,8 +200,13 @@ type Options struct {
 	// EvaluationDataNumber for TCB info and QE identity that should be requested from PCS.
 	// If this is non-zero and verification succeeds, the TCB info and the QE identity were at
 	// EvaluationDataNumber or newer.
-	// If GetCollateral is false, the collateral will not be fetched and thus the number is not checked.
+	// If neither GetCollateral nor Collateral is set, no collateral is used and the number is not checked.
 	EvaluationDataNumber int
+
+	// Collateral, if set, is used instead of retrieving the collateral from PCS. It is verified like
+	// fetched collateral, so it may come from an untrusted source. It may be outdated, though: set
+	// EvaluationDataNumber to enforce a minimum version. Outdated CRLs are accepted until they expire.
+	Collateral *RawCollateral
 
 	chain             *PCKCertificateChain
 	collateral        *Collateral
@@ -520,9 +525,9 @@ func obtainCollateral(ctx context.Context, fmspc string, ca string, options *Opt
 	return collateral, nil
 }
 
-// parse parses raw collateral. The signed values are extracted with exact key matching, because
-// unmarshaling into a struct matches keys case-insensitively, so that an unsigned "TCBInfo" could
-// shadow the signed "tcbInfo".
+// parse parses raw collateral, which may be untrusted. The signed values are extracted with exact
+// key matching, because unmarshaling into a struct matches keys case-insensitively, so that an
+// unsigned "TCBInfo" could shadow the signed "tcbInfo".
 func (r *RawCollateral) parse() (*Collateral, error) {
 	c := &Collateral{}
 	var err error
@@ -905,7 +910,7 @@ func verifyPCKCertificationChain(options *Options) error {
 	logger.V(1).Info("PCK Certificate Chain verified successfully")
 
 	if options.CheckRevocations {
-		if options.GetCollateral {
+		if options.collateral != nil {
 			logger.V(1).Info("Verifying Root CA CRL")
 			if err := validateCRL(collateral.RootCaCrl, rootCert); err != nil {
 				return fmt.Errorf("root CA CRL verification failed using root certificate in PCK Certificate chain: %v", err)
@@ -1457,7 +1462,7 @@ func verifyResponse(signingPhrase string, rootCertificate *x509.Certificate, sig
 	logger.V(1).Info("Response body verified successfully using signing certificate")
 
 	if options.CheckRevocations {
-		if options.GetCollateral {
+		if options.collateral != nil {
 			logger.V(1).Info("Verifying Root CA CRL using root certificate in the issuer's chain")
 			if err := validateCRL(crl, rootCertificate); err != nil {
 				return fmt.Errorf("root CA CRL verification failed using root certificate in the issuer's chain: %v", err)
@@ -1560,8 +1565,8 @@ func verifyEvidence(quote any, options *Options) error {
 	}
 	logger.V(1).Info("PCK Certificate Chain successfully verified")
 
-	if options.GetCollateral {
-		logger.V(1).Info("Verifying the collaterals obtained from the Intel PCS")
+	if options.collateral != nil {
+		logger.V(1).Info("Verifying the collaterals")
 		if err := verifyCollateral(options); err != nil {
 			return fmt.Errorf("could not verify collaterals obtained: %v", err)
 		}
@@ -1687,21 +1692,23 @@ func tdxQuote(ctx context.Context, quote any, options *Options) error {
 	logger.V(1).Info("PCK Certificate Chain extracted successfully")
 
 	var collateral *Collateral
-	if options.GetCollateral {
-
+	raw := options.Collateral
+	if raw == nil && options.GetCollateral {
 		logger.V(1).Info("Obtaining collaterals using APIs from the Intel PCS")
 		ca, err := extractCaFromPckCert(chain.PCKCertificate)
 		if err != nil {
 			return err
 		}
-		raw, err := obtainCollateral(ctx, exts.FMSPC, ca, options)
+		raw, err = obtainCollateral(ctx, exts.FMSPC, ca, options)
 		if err != nil {
 			return err
 		}
+		logger.V(1).Info("Collaterals successfully obtained using the APIs from the Intel PCS")
+	}
+	if raw != nil {
 		if collateral, err = raw.parse(); err != nil {
 			return fmt.Errorf("could not parse collaterals: %w", err)
 		}
-		logger.V(1).Info("Collaterals successfully obtained using the APIs from the Intel PCS")
 	}
 	options.collateral = collateral
 	options.pckCertExtensions = exts
