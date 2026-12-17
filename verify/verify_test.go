@@ -505,15 +505,40 @@ func TestVerifyTcbInfoEvaluationDataNumber(t *testing.T) {
 func TestGetQeIdentity(t *testing.T) {
 	getter := testcases.TestGetter
 	collateral := &RawCollateral{}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
+	if err := getQeIdentity(context.Background(), getter, collateral, 0); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestGetQeIdentityWithTcbEvaluationDataNumber(t *testing.T) {
+	// Only serve the QE identity at the requested evaluation data number.
+	getter := &testcases.Getter{Responses: map[string]testcases.HTTPResponse{
+		pcs.QeIdentityURLWithEvaluationDataNumber(15): {
+			Header: testcases.QeIdentityHeader,
+			Body:   testdata.QeIdentityBody,
+		},
+	}}
+	collateral := &RawCollateral{}
+	if err := getQeIdentity(context.Background(), getter, collateral, 15); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestVerifyQeIdentityEvaluationDataNumber(t *testing.T) {
+	collateral := fetchTestCollateral(t, "50806f000000")
+	for n, wantErr := range map[int]bool{0: false, 15: false, 16: true} {
+		options := &Options{collateral: collateral, Now: testTimeSet(currentTime), EvaluationDataNumber: n}
+		err := verifyQeIdentity(options)
+		if wantErr != (err != nil) || (wantErr && !strings.Contains(err.Error(), "QE identity has an outdated")) {
+			t.Errorf("verifyQeIdentity() with EvaluationDataNumber %d = %v, want error: %v", n, err, wantErr)
+		}
 	}
 }
 
 func TestGetRootCRL(t *testing.T) {
 	getter := testcases.TestGetter
 	collateral := &RawCollateral{}
-	if err := getQeIdentity(context.Background(), getter, collateral); err != nil {
+	if err := getQeIdentity(context.Background(), getter, collateral, 0); err != nil {
 		t.Fatal(err)
 	}
 

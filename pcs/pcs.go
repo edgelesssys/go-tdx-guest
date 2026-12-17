@@ -597,3 +597,8 @@ func TcbInfoURLWithEvaluationDataNumber(fmspc string, evaluationDataNumber int) 
 func QeIdentityURL() string {
 	return fmt.Sprintf("%s/qe/identity", TdxBaseURL)
 }
+
+// QeIdentityURLWithEvaluationDataNumber returns the Intel PCS URL for retrieving QE identity at a specific evaluationDataNumber.
+func QeIdentityURLWithEvaluationDataNumber(evaluationDataNumber int) string {
+	return fmt.Sprintf("%s/qe/identity?tcbEvaluationDataNumber=%d", TdxBaseURL, evaluationDataNumber)
+}
