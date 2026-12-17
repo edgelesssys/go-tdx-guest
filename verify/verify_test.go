@@ -15,10 +15,12 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -29,6 +31,7 @@ import (
 	pb "github.com/edgelesssys/go-tdx-guest/proto/tdx"
 	testcases "github.com/edgelesssys/go-tdx-guest/testing"
 	"github.com/edgelesssys/go-tdx-guest/testing/testdata"
+	"github.com/edgelesssys/go-tdx-guest/verify/trust"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/logger"
 )
@@ -963,7 +966,7 @@ func TestNegativeRawQuoteVerifyWithCollateral(t *testing.T) {
 func TestNegativeCheckRevocation(t *testing.T) {
 	getter := testcases.TestGetter
 	options := &Options{CheckRevocations: true, GetCollateral: false, Getter: getter}
-	wantErr := "unable to check for certificate revocation as GetCollateral parameter in the options is set to false"
+	wantErr := "unable to check for certificate revocation as neither GetCollateral nor Collateral is set in the options"
 	for name, rawTdxQuote := range rawTdxQuoteFuncs {
 		t.Run(name, func(t *testing.T) {
 			if err := rawTdxQuote(testdata.RawQuote, options); err == nil || err.Error() != wantErr {
@@ -1289,5 +1292,162 @@ func TestDisableTcbStatusCheckOption(t *testing.T) {
 	}
 	if err := verifyQuote(quote, &optsTrue); err == nil || !strings.Contains(err.Error(), ErrTdxTcbStatus.Error()) {
 		t.Errorf("verifyQuote() with DisableTcbStatusCheck=false got %v, want error containing %v", err, ErrTdxTcbStatus)
+	}
+}
+
+// rawTestCollateral returns a copy of the sample collateral.
+func rawTestCollateral(t *testing.T) *RawCollateral {
+	t.Helper()
+	r, err := obtainCollateral(context.Background(), "50806f000000", platformIssuerID, &Options{CheckRevocations: true, Getter: testcases.TestGetter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []*[]byte{&r.TcbInfo, &r.TcbInfoIssuerChain, &r.QeIdentity, &r.QeIdentityIssuerChain, &r.PckCrl, &r.PckCrlIssuerChain, &r.RootCaCrl} {
+		*b = bytes.Clone(*b)
+	}
+	return r
+}
+
+// addUnsignedKey adds a key next to the signed value of a PCS response body.
+func addUnsignedKey(body []byte, key, value string) []byte {
+	body = bytes.TrimSpace(body)
+	return append(body[:len(body)-1], fmt.Sprintf(",%q:%s}", key, value)...)
+}
+
+func TestRawQuoteVerifyWithProvidedCollateral(t *testing.T) {
+	testCases := map[string]struct {
+		mutate  func(*RawCollateral)
+		opts    func(*Options)
+		wantErr string
+	}{
+		"success": {
+			opts: func(o *Options) { o.DisableTcbStatusCheck = true },
+		},
+		"success with evaluation data number": {
+			opts: func(o *Options) { o.DisableTcbStatusCheck = true; o.EvaluationDataNumber = 15 },
+		},
+		"GetCollateral is ignored": {
+			opts: func(o *Options) { o.DisableTcbStatusCheck = true; o.GetCollateral = true },
+		},
+		// Unmarshaling the whole response into a struct would let these unsigned keys override the TCB
+		// levels of the signed values, which would then fail verification.
+		"unsigned TCB info next to the signed one is ignored": {
+			mutate: func(c *RawCollateral) {
+				c.TcbInfo = addUnsignedKey(c.TcbInfo, "TCBInfo", `{"tcbLevels":[]}`)
+			},
+			opts: func(o *Options) { o.DisableTcbStatusCheck = true },
+		},
+		"unsigned QE identity next to the signed one is ignored": {
+			mutate: func(c *RawCollateral) {
+				c.QeIdentity = addUnsignedKey(c.QeIdentity, "EnclaveIdentity", `{"tcbLevels":[]}`)
+			},
+			opts: func(o *Options) { o.DisableTcbStatusCheck = true },
+		},
+		// The sample TCB info does not match the sample quote, so this is the first check that fails.
+		"TCB status check": {
+			wantErr: "TDX TCB info reported by Intel PCS failed TCB status check: no matching TCB level found",
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			collateral := rawTestCollateral(t)
+			if tc.mutate != nil {
+				tc.mutate(collateral)
+			}
+			options := &Options{
+				CheckRevocations: true,
+				Collateral:       collateral,
+				Getter:           &testcases.Getter{}, // Fails every request.
+				Now:              testTimeSet(currentTime),
+			}
+			if tc.opts != nil {
+				tc.opts(options)
+			}
+			err := RawTdxQuote(testdata.RawQuote, options)
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("RawTdxQuote() = %v, want nil", err)
+			}
+			if tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr) {
+				t.Errorf("RawTdxQuote() = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRawQuoteVerifyWithProvidedCollateralNegative(t *testing.T) {
+	testCases := map[string]struct {
+		mutate  func(*RawCollateral)
+		opts    func(*Options)
+		wantErr string
+	}{
+		"expired TCB info": {
+			opts:    func(o *Options) { o.Now.TcbInfo = futureTime },
+			wantErr: ErrTcbInfoExpired.Error(),
+		},
+		"expired QE identity": {
+			opts:    func(o *Options) { o.Now.QeIdentity = futureTime },
+			wantErr: ErrQeIdentityExpired.Error(),
+		},
+		"expired PCK CRL": {
+			opts:    func(o *Options) { o.Now.PckCrl = futureTime },
+			wantErr: ErrPCKCrlExpired.Error(),
+		},
+		"expired root CA CRL": {
+			opts:    func(o *Options) { o.Now.RootCaCrl = futureTime },
+			wantErr: ErrRootCaCrlExpired.Error(),
+		},
+		"outdated evaluation data number": {
+			opts:    func(o *Options) { o.EvaluationDataNumber = 16 },
+			wantErr: "TCB info has an outdated TcbEvaluationDataNumber",
+		},
+		"missing TCB info": {
+			mutate:  func(c *RawCollateral) { c.TcbInfo = nil },
+			wantErr: "could not parse collaterals",
+		},
+		"missing PCK CRL": {
+			mutate:  func(c *RawCollateral) { c.PckCrl = nil },
+			wantErr: ErrCrlEmpty.Error(),
+		},
+		"invalid PCK CRL": {
+			mutate:  func(c *RawCollateral) { c.PckCrl = []byte("garbage") },
+			wantErr: "could not parse collaterals: PCK CRL",
+		},
+		"invalid issuer chain": {
+			mutate:  func(c *RawCollateral) { c.TcbInfoIssuerChain = []byte("garbage") },
+			wantErr: "could not parse collaterals",
+		},
+		"tampered TCB info": {
+			mutate: func(c *RawCollateral) {
+				c.TcbInfo = bytes.Replace(c.TcbInfo, []byte(`"tcbInfo":{`), []byte(`"tcbInfo":{ `), 1)
+			},
+			wantErr: "tcbInfo response verification failed",
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			collateral := rawTestCollateral(t)
+			if tc.mutate != nil {
+				tc.mutate(collateral)
+			}
+			options := &Options{
+				CheckRevocations: true,
+				Collateral:       collateral,
+				Getter:           &testcases.Getter{},
+				Now:              testTimeSet(currentTime),
+			}
+			if tc.opts != nil {
+				tc.opts(options)
+			}
+			err := RawTdxQuote(testdata.RawQuote, options)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("RawTdxQuote() = %v, want error containing %q", err, tc.wantErr)
+			}
+			// Invalid provided collateral must not be reported as a network problem.
+			var crlErr CRLUnavailableErr
+			var recreationErr *trust.AttestationRecreationErr
+			if errors.As(err, &crlErr) || errors.As(err, &recreationErr) {
+				t.Errorf("RawTdxQuote() returned %T, want an error that does not indicate a network problem", err)
+			}
+		})
 	}
 }
