@@ -197,9 +197,10 @@ type Options struct {
 	// DisableTcbStatusCheck set to true if the verifier should NOT check TCB status reported by Intel PCS.
 	DisableTcbStatusCheck bool
 
-	// EvaluationDataNumber for TCB info that should be requested from PCS.
-	// If this is non-zero and verification succeeds, the TCB info was at EvaluationDataNumber or newer.
-	// If GetCollateral is false, the TCBInfo will not be fetched and thus the number is not checked.
+	// EvaluationDataNumber for TCB info and QE identity that should be requested from PCS.
+	// If this is non-zero and verification succeeds, the TCB info and the QE identity were at
+	// EvaluationDataNumber or newer.
+	// If GetCollateral is false, the collateral will not be fetched and thus the number is not checked.
 	EvaluationDataNumber int
 
 	chain             *PCKCertificateChain
@@ -437,8 +438,11 @@ func getTcbInfo(ctx context.Context, fmspc string, getter trust.HTTPSGetter, col
 	return nil
 }
 
-func getQeIdentity(ctx context.Context, getter trust.HTTPSGetter, collateral *RawCollateral) error {
+func getQeIdentity(ctx context.Context, getter trust.HTTPSGetter, collateral *RawCollateral, evaluationDataNumber int) error {
 	qeIdentityURL := pcs.QeIdentityURL()
+	if evaluationDataNumber > 0 {
+		qeIdentityURL = pcs.QeIdentityURLWithEvaluationDataNumber(evaluationDataNumber)
+	}
 	logger.V(2).Info("Getting QE Identity: ", qeIdentityURL)
 	header, body, err := trust.GetWith(ctx, getter, qeIdentityURL)
 	if err != nil {
@@ -496,7 +500,7 @@ func obtainCollateral(ctx context.Context, fmspc string, ca string, options *Opt
 	logger.V(1).Info("Successfully received TCB Info API response from the Intel PCS")
 
 	logger.V(1).Info("Getting QE Identity API response from the Intel PCS")
-	if err := getQeIdentity(ctx, getter, collateral); err != nil {
+	if err := getQeIdentity(ctx, getter, collateral, options.EvaluationDataNumber); err != nil {
 		return nil, fmt.Errorf("unable to receive QeIdentity: %v", err)
 	}
 	logger.V(1).Info("Successfully received QE Identity API response from the Intel PCS")
@@ -1532,6 +1536,9 @@ func verifyQeIdentity(options *Options) error {
 	if err := verifyResponse(tcbSigningPhrase, collateral.QeIdentityIssuerRootCertificate, collateral.QeIdentityIssuerIntermediateCertificate,
 		collateral.EnclaveIdentityBody, signature, collateral.RootCaCrl, options, options.Now.QeIdentity); err != nil {
 		return fmt.Errorf("QeIdentity response verification failed: %v", err)
+	}
+	if n := options.EvaluationDataNumber; n > 0 && qeIdentity.TcbEvaluationDataNumber < n {
+		return fmt.Errorf("QE identity has an outdated TcbEvaluationDataNumber (got %d, requested %d)", qeIdentity.TcbEvaluationDataNumber, n)
 	}
 
 	return nil
